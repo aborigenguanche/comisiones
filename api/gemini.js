@@ -23,7 +23,7 @@ module.exports = async (req, res) => {
 
     // 3. Seleccionar modelo
     const MODEL =
-      process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
+      process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
 
     // 4. Obtener datos enviados desde el HTML
     let body = req.body;
