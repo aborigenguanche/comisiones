@@ -1,94 +1,191 @@
 
 module.exports = async (req, res) => {
+  // 1. Comprobar método HTTP
   if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
     return res.status(405).json({
       error: "Método no permitido"
     });
   }
 
   try {
-    const API_KEY = process.env.GEMINI_API_KEY;
+    // 2. Obtener y comprobar API key
+    const API_KEY = process.env.GEMINI_API_KEY?.trim();
 
     if (!API_KEY) {
+      console.error("GEMINI_CONFIG_ERROR: GEMINI_API_KEY no está configurada");
+
       return res.status(500).json({
-        error: "Falta configurar GEMINI_API_KEY en Vercel"
+        error: "Falta configurar GEMINI_API_KEY en Vercel",
+        diagnostic: "MISSING_API_KEY"
       });
     }
 
-    const { messages, forceJson } = req.body || {};
+    // 3. Seleccionar modelo
+    const MODEL =
+      process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
 
-    if (!Array.isArray(messages)) {
+    // 4. Obtener datos enviados desde el HTML
+    let body = req.body;
+
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        return res.status(400).json({
+          error: "El cuerpo de la petición no contiene JSON válido",
+          diagnostic: "INVALID_JSON"
+        });
+      }
+    }
+
+    const { messages, forceJson = true } = body || {};
+
+    if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({
-        error: "Mensajes no válidos"
+        error: "No se han recibido mensajes válidos",
+        diagnostic: "INVALID_MESSAGES"
       });
     }
 
-    const systemMessage = messages.find(
-      m => m.role === "system"
-    );
+    // 5. Extraer instrucciones del sistema
+    const systemMessages = messages
+      .filter(m => m && m.role === "system")
+      .map(m => String(m.content || "").trim())
+      .filter(Boolean);
 
-    const contents = messages
-      .filter(m => m.role !== "system")
+    const systemInstruction = systemMessages.join("\n\n");
+
+    // 6. Convertir mensajes al formato Gemini
+    const conversation = messages
+      .filter(m =>
+        m &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim() !== ""
+      )
       .map(m => ({
         role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: String(m.content || "") }]
+        parts: [{ text: m.content }]
       }));
+
+    if (conversation.length === 0) {
+      return res.status(400).json({
+        error: "No hay contenido para enviar a Gemini",
+        diagnostic: "EMPTY_CONVERSATION"
+      });
+    }
+
+    // 7. Unir mensajes consecutivos del mismo rol
+    const contents = [];
+
+    for (const message of conversation) {
+      const previous = contents[contents.length - 1];
+
+      if (previous && previous.role === message.role) {
+        previous.parts[0].text += "\n\n" + message.parts[0].text;
+      } else {
+        contents.push(message);
+      }
+    }
+
+    // 8. Preparar configuración de generación
+    const generationConfig = {
+      temperature: 0.3,
+      maxOutputTokens: 8192
+    };
+
+    if (forceJson) {
+      generationConfig.responseMimeType = "application/json";
+    }
 
     const payload = {
       contents,
-      ...(systemMessage ? {
-        systemInstruction: {
-          parts: [{ text: systemMessage.content }]
-        }
-      } : {}),
-      generationConfig: {
-        temperature: 0.3,
-        maxOutputTokens: 8192,
-        ...(forceJson ? {
-          responseMimeType: "application/json"
-        } : {})
-      }
+      generationConfig
     };
 
-    const response = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": API_KEY
-        },
-        body: JSON.stringify(payload)
-      }
-    );
+    if (systemInstruction) {
+      payload.systemInstruction = {
+        parts: [{ text: systemInstruction }]
+      };
+    }
 
-    const data = await response.json();
+    // 9. Llamar a Gemini API
+    const endpoint =
+      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
 
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": API_KEY
+      },
+      body: JSON.stringify(payload)
+    });
+
+    // 10. Leer respuesta de Google
+    const responseText = await response.text();
+
+    let data;
+
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      data = {
+        error: {
+          message: responseText || "Respuesta no válida de Google"
+        }
+      };
+    }
+
+    // 11. Registrar errores sin exponer la clave
     if (!response.ok) {
-      console.error("Gemini error:", response.status, data);
+      const googleError = data.error || {};
+
+      console.error("GEMINI_DIAGNOSTIC:", JSON.stringify({
+        httpStatus: response.status,
+        status: googleError.status || "UNKNOWN",
+        message: googleError.message || "Sin mensaje de Google",
+        model: MODEL
+      }));
 
       return res.status(response.status).json({
-        error: data.error?.message || "Error de Gemini"
+        error: googleError.message || "Error al comunicarse con Gemini",
+        diagnostic: googleError.status || "GEMINI_API_ERROR",
+        httpStatus: response.status
       });
     }
 
-    const text = data.candidates?.[0]?.content?.parts
-      ?.map(p => p.text || "")
+    // 12. Extraer texto generado
+    const generatedText = data.candidates?.[0]?.content?.parts
+      ?.map(part => part.text || "")
       .join("");
 
-    if (!text) {
+    if (!generatedText) {
+      console.error("GEMINI_EMPTY_RESPONSE:", JSON.stringify({
+        model: MODEL,
+        finishReason: data.candidates?.[0]?.finishReason || "UNKNOWN",
+        promptFeedback: data.promptFeedback || null
+      }));
+
       return res.status(502).json({
-        error: "Gemini no devolvió contenido"
+        error: "Gemini no ha devuelto contenido",
+        diagnostic: "EMPTY_GEMINI_RESPONSE"
       });
     }
 
-    return res.status(200).json({ text });
+    // 13. Respuesta compatible con el HTML actual
+    return res.status(200).json({
+      text: generatedText
+    });
 
   } catch (error) {
-    console.error("Backend error:", error);
+    // 14. Errores internos
+    console.error("GEMINI_BACKEND_ERROR:", error.message);
 
     return res.status(500).json({
-      error: error.message || "Error interno"
+      error: "Error interno en el servidor Gemini",
+      diagnostic: "INTERNAL_SERVER_ERROR"
     });
   }
 };
