@@ -29,7 +29,7 @@ module.exports = async (req, res) => {
     // Se utiliza exactamente el valor configurado en Vercel.
     // Si no existe, se utiliza el modelo predeterminado.
     const MODEL =
-      process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
+      const MODEL = "gemini-3.5-flash";
 
     // 4. Diagnóstico de ejecución
     console.log("GEMINI_RUNTIME_CONFIG:", JSON.stringify({
