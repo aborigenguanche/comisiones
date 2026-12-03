@@ -3,17 +3,21 @@ module.exports = async (req, res) => {
   // 1. Comprobar método HTTP
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
+
     return res.status(405).json({
-      error: "Método no permitido"
+      error: "Método no permitido",
+      diagnostic: "METHOD_NOT_ALLOWED"
     });
   }
 
   try {
-    // 2. Obtener y comprobar API key
+    // 2. Obtener API key
     const API_KEY = process.env.GEMINI_API_KEY?.trim();
 
     if (!API_KEY) {
-      console.error("GEMINI_CONFIG_ERROR: GEMINI_API_KEY no está configurada");
+      console.error(
+        "GEMINI_CONFIG_ERROR: GEMINI_API_KEY no está configurada"
+      );
 
       return res.status(500).json({
         error: "Falta configurar GEMINI_API_KEY en Vercel",
@@ -22,10 +26,20 @@ module.exports = async (req, res) => {
     }
 
     // 3. Seleccionar modelo
+    // Se utiliza exactamente el valor configurado en Vercel.
+    // Si no existe, se utiliza el modelo predeterminado.
     const MODEL =
       process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
 
-    // 4. Obtener datos enviados desde el HTML
+    // 4. Diagnóstico de ejecución
+    console.log("GEMINI_RUNTIME_CONFIG:", JSON.stringify({
+      model: MODEL,
+      envConfigured: Boolean(process.env.GEMINI_MODEL),
+      vercelEnv: process.env.VERCEL_ENV || "unknown",
+      deployment: process.env.VERCEL_URL || "unknown"
+    }));
+
+    // 5. Obtener y validar el cuerpo
     let body = req.body;
 
     if (typeof body === "string") {
@@ -39,7 +53,10 @@ module.exports = async (req, res) => {
       }
     }
 
-    const { messages, forceJson = true } = body || {};
+    const {
+      messages,
+      forceJson = true
+    } = body || {};
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({
@@ -48,7 +65,7 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 5. Extraer instrucciones del sistema
+    // 6. Extraer instrucciones del sistema
     const systemMessages = messages
       .filter(m => m && m.role === "system")
       .map(m => String(m.content || "").trim())
@@ -56,7 +73,7 @@ module.exports = async (req, res) => {
 
     const systemInstruction = systemMessages.join("\n\n");
 
-    // 6. Convertir mensajes al formato Gemini
+    // 7. Convertir mensajes al formato Gemini
     const conversation = messages
       .filter(m =>
         m &&
@@ -76,20 +93,21 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 7. Unir mensajes consecutivos del mismo rol
+    // 8. Unir mensajes consecutivos del mismo rol
     const contents = [];
 
     for (const message of conversation) {
       const previous = contents[contents.length - 1];
 
       if (previous && previous.role === message.role) {
-        previous.parts[0].text += "\n\n" + message.parts[0].text;
+        previous.parts[0].text +=
+          "\n\n" + message.parts[0].text;
       } else {
         contents.push(message);
       }
     }
 
-    // 8. Preparar configuración de generación
+    // 9. Preparar configuración de generación
     const generationConfig = {
       temperature: 0.3,
       maxOutputTokens: 8192
@@ -110,10 +128,13 @@ module.exports = async (req, res) => {
       };
     }
 
-    // 9. Llamar a Gemini API
+    // 10. Construir endpoint
     const endpoint =
       `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
 
+    console.log("GEMINI_REQUEST_ENDPOINT:", endpoint);
+
+    // 11. Enviar petición a Gemini
     const response = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -123,7 +144,7 @@ module.exports = async (req, res) => {
       body: JSON.stringify(payload)
     });
 
-    // 10. Leer respuesta de Google
+    // 12. Leer respuesta de Google
     const responseText = await response.text();
 
     let data;
@@ -138,7 +159,7 @@ module.exports = async (req, res) => {
       };
     }
 
-    // 11. Registrar errores sin exponer la clave
+    // 13. Gestionar errores de Google
     if (!response.ok) {
       const googleError = data.error || {};
 
@@ -146,17 +167,37 @@ module.exports = async (req, res) => {
         httpStatus: response.status,
         status: googleError.status || "UNKNOWN",
         message: googleError.message || "Sin mensaje de Google",
-        model: MODEL
+        model: MODEL,
+        deployment: process.env.VERCEL_URL || "unknown"
       }));
+
+      // Extraer tiempo de espera si Google lo proporciona
+      const retryMatch = String(
+        googleError.message || ""
+      ).match(/retry in ([0-9.]+)s/i);
+
+      const retryAfter = response.headers.get("retry-after");
+
+      const retrySeconds = retryMatch
+        ? Math.ceil(Number(retryMatch[1]))
+        : retryAfter
+          ? Math.ceil(Number(retryAfter))
+          : null;
+
+      if (retrySeconds !== null && Number.isFinite(retrySeconds)) {
+        res.setHeader("Retry-After", String(retrySeconds));
+      }
 
       return res.status(response.status).json({
         error: googleError.message || "Error al comunicarse con Gemini",
         diagnostic: googleError.status || "GEMINI_API_ERROR",
-        httpStatus: response.status
+        httpStatus: response.status,
+        model: MODEL,
+        retryAfter: retrySeconds
       });
     }
 
-    // 12. Extraer texto generado
+    // 14. Extraer texto generado
     const generatedText = data.candidates?.[0]?.content?.parts
       ?.map(part => part.text || "")
       .join("");
@@ -170,18 +211,25 @@ module.exports = async (req, res) => {
 
       return res.status(502).json({
         error: "Gemini no ha devuelto contenido",
-        diagnostic: "EMPTY_GEMINI_RESPONSE"
+        diagnostic: "EMPTY_GEMINI_RESPONSE",
+        model: MODEL
       });
     }
 
-    // 13. Respuesta compatible con el HTML actual
+    // 15. Respuesta compatible con el HTML actual
     return res.status(200).json({
-      text: generatedText
+      text: generatedText,
+      diagnostic: {
+        model: MODEL
+      }
     });
 
   } catch (error) {
-    // 14. Errores internos
-    console.error("GEMINI_BACKEND_ERROR:", error.message);
+    // 16. Errores internos
+    console.error("GEMINI_BACKEND_ERROR:", JSON.stringify({
+      message: error.message,
+      name: error.name
+    }));
 
     return res.status(500).json({
       error: "Error interno en el servidor Gemini",
